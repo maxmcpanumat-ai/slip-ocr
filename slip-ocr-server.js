@@ -16,7 +16,7 @@ try { jsQR = require('jsqr'); } catch (e) { console.warn('⚠️ [OCR] ไม่
 
 const PORT = process.env.PORT || 3000;
 // เวอร์ชันของไฟล์นี้ (ปุ่ม "ทดสอบการเชื่อมต่อ" ในบอทจะแสดง -> เช็กได้ว่าเซิร์ฟเวอร์ทุกตัว Deploy ตัวเดียวกันแล้ว)
-const OCR_VERSION = '2026-12-01c';
+const OCR_VERSION = '2026-12-02';
 const OCR_SECRET = String(process.env.OCR_SECRET || '');
 const LANGS = (process.env.OCR_LANGS || 'tha+eng').split('+').map(s => s.trim()).filter(Boolean);
 const ENG_PASS = process.env.OCR_ENG_PASS !== '0';
@@ -634,6 +634,66 @@ function closeThinLines(pgm, k) {
   } catch (e) { return null; }
 }
 
+// 👤 ชื่อไทยที่ตัวอ่านภาษาอังกฤษ "แย่ง" ไปอ่านเป็นตัวอังกฤษ (เช่น "นาย IgA อบแก้ว" แทน "นาย ณัฐวุฒิ อบแก้ว")
+//    -> อ่านเฉพาะบรรทัดนั้นซ้ำ โดยห้ามตัวอักษรอังกฤษ (บังคับให้อ่านเป็นภาษาไทย) แล้วใช้แทนบรรทัดเดิม
+const LATIN_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+const TH_NAME_PREFIX = /(นาย|นางสาว|นาง|น\.ส\.|ด\.ช\.|ด\.ญ\.)/;
+function mixedNameLine(line) {
+  const m = String(line || '').match(/(นาย|นางสาว|นาง|น\.ส\.|ด\.ช\.|ด\.ญ\.)\s*(.*)$/);
+  if (!m) return false;
+  return /[A-Za-z]/.test(m[2]) && /[ก-ฮ]/.test(m[2]);
+}
+function pgmSize(pgm) {
+  const m = pgm && pgm.subarray(0, 40).toString('latin1').match(/^P5\n(\d+) (\d+)\n/);
+  return m ? { W: +m[1], H: +m[2] } : null;
+}
+// รวมคำจาก tsv เป็นบรรทัด (ตัดช่องว่างออก) พร้อมกรอบของบรรทัด
+function tsvLines(tsv) {
+  const lines = new Map();
+  for (const row of String(tsv || '').split('\n')) {
+    const c = row.split('\t');
+    if (c.length < 12 || c[0] !== '5') continue;
+    const word = String(c[11] || '').replace(/\s+/g, '');
+    if (!word) continue;
+    const key = c[2] + '.' + c[3] + '.' + c[4];
+    const l = +c[6], t = +c[7], w = +c[8], h = +c[9];
+    let L = lines.get(key);
+    if (!L) { L = { text: '', l, t, r: l + w, b: t + h }; lines.set(key, L); }
+    L.text += word;
+    L.l = Math.min(L.l, l); L.t = Math.min(L.t, t); L.r = Math.max(L.r, l + w); L.b = Math.max(L.b, t + h);
+  }
+  return Array.from(lines.values());
+}
+async function fixMixedNameLines(w, img, text, tsv) {
+  const src = String(text || '').split('\n');
+  const targets = src.map((l, i) => ({ l, i })).filter(x => mixedNameLine(x.l)).slice(0, 3);
+  const size = pgmSize(img);
+  if (!targets.length || !tsv || !size) return text;
+  const lines = tsvLines(tsv);
+  let changed = 0, blk = false;
+  try {
+    for (const tg of targets) {
+      const key = tg.l.replace(/\s+/g, '');
+      const L = lines.find(x => x.text === key);
+      if (!L) continue;
+      if (!blk) { await w.setParameters({ tessedit_char_blacklist: LATIN_LETTERS }); blk = true; }
+      const pad = Math.max(6, Math.round((L.b - L.t) * 0.3));
+      const left = Math.max(0, L.l - pad), top = Math.max(0, L.t - pad);
+      const rect = { left, top, width: Math.min(size.W - left, L.r - L.l + pad * 2), height: Math.min(size.H - top, L.b - L.t + pad * 2) };
+      const r = await recognizeSafe(w, img, 'main', { rectangle: rect });
+      const nl = String(r.data.text || '').replace(/\s*\n+\s*/g, ' ').trim();
+      // ใช้ผลใหม่เมื่อยังมีคำนำหน้าชื่อ และอ่านได้ตัวไทยไม่น้อยกว่าเดิม
+      const thai = (t) => (t.match(/[ก-ฮ]/g) || []).length;
+      if (nl && TH_NAME_PREFIX.test(nl) && !/[A-Za-z]/.test(nl) && thai(nl) >= thai(tg.l)) {
+        console.log('👤 [OCR] อ่านชื่อซ้ำ (ไทยล้วน): "' + tg.l.trim() + '" -> "' + nl + '"');
+        src[tg.i] = nl; changed++;
+      }
+    }
+  } catch (e) { console.error('⚠️ [OCR] อ่านชื่อซ้ำไม่สำเร็จ:', e.message); }
+  finally { if (blk) { try { await w.setParameters({ tessedit_char_blacklist: '' }); } catch (e) {} } }
+  return changed ? src.join('\n') : text;
+}
+
 // ยอดเงิน (x.xx > 0) ทั้งหมดในข้อความ · ไม่นับบรรทัดค่าธรรมเนียม และบรรทัดเวลา
 function moneyList(text) {
   const out = [];
@@ -684,9 +744,10 @@ async function readSlipImage(buf, type) {
   const rgbaKeep = DESAT_RETRY ? rgba : null; // เก็บไว้อ่านซ้ำแบบลบพื้นหลังสี (ถ้าหายอดไม่เจอ)
   rgba = null;
   T.prep = Date.now();
-  const r1 = await recognizeSafe(main, img, 'main');
+  const r1 = await recognizeSafe(main, img, 'main', {}, { text: true, tsv: true });
   T.ocr = Date.now();
-  const text = String(r1.data.text || '');
+  let text = String(r1.data.text || '');
+  if (text.split('\n').some(mixedNameLine)) { text = await fixMixedNameLines(main, img, text, r1.data.tsv); T.ocr = Date.now(); }
   let textEng = '', tsvEng = '';
   let refRetry = false;
   const runEng = async () => {
@@ -712,8 +773,9 @@ async function readSlipImage(buf, type) {
       const imgA = prepareImage(rgbaKeep, null, undefined, true);
       if (imgA) {
         const readV = async (img) => {
-          const r = await recognizeSafe(main, img, 'main');
-          const th = String(r.data.text || '');
+          const r = await recognizeSafe(main, img, 'main', {}, { text: true, tsv: true });
+          let th = String(r.data.text || '');
+          if (img === imgA && th.split('\n').some(mixedNameLine)) th = await fixMixedNameLines(main, img, th, r.data.tsv);
           const en = await engPassFull(img);
           const a = moneyList(th), b = moneyList(en.text);
           return { img, th, en: en.text, tsv: en.tsv, vals: Array.from(new Set(a.concat(b))), agree: Array.from(new Set(a.filter(v => b.includes(v)))) };

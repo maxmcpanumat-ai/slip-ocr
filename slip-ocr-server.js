@@ -16,7 +16,7 @@ try { jsQR = require('jsqr'); } catch (e) { console.warn('⚠️ [OCR] ไม่
 
 const PORT = process.env.PORT || 3000;
 // เวอร์ชันของไฟล์นี้ (ปุ่ม "ทดสอบการเชื่อมต่อ" ในบอทจะแสดง -> เช็กได้ว่าเซิร์ฟเวอร์ทุกตัว Deploy ตัวเดียวกันแล้ว)
-const OCR_VERSION = '2026-12-01';
+const OCR_VERSION = '2026-12-01c';
 const OCR_SECRET = String(process.env.OCR_SECRET || '');
 const LANGS = (process.env.OCR_LANGS || 'tha+eng').split('+').map(s => s.trim()).filter(Boolean);
 const ENG_PASS = process.env.OCR_ENG_PASS !== '0';
@@ -601,6 +601,39 @@ app.post('/ocr', async (req, res) => {
 });
 
 // อ่านรูปสลิป 1 รูป (ทำในคิว ทีละรูป)
+// ✏️ ลบเส้นบาง ๆ (ลายเส้นการ์ตูน/ลายผ้าที่ทับตัวเลข) ออกจากรูป PGM: ขยายสีขาว k พิกเซล แล้วหดกลับ
+//    เส้นที่บางกว่า k หายไป · ตัวเลขยอดเงินตัวใหญ่ (เส้นหนา) ยังอยู่ · ตัวหนังสือเล็กอาจหายด้วย จึงใช้อ่านยอดเงินอย่างเดียว
+function closeThinLines(pgm, k) {
+  try {
+    const head = pgm.subarray(0, 40).toString('latin1');
+    const m = head.match(/^P5\n(\d+) (\d+)\n255\n/);
+    if (!m) return null;
+    const W = +m[1], H = +m[2], off = m[0].length;
+    const src = pgm.subarray(off, off + W * H);
+    const r = Math.floor(k / 2);
+    const pass = (inp, horiz, useMax) => {
+      const out = new Uint8Array(W * H);
+      for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+        let v = useMax ? 0 : 255;
+        for (let d = -r; d <= r; d++) {
+          const xx = horiz ? x + d : x, yy = horiz ? y : y + d;
+          if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+          const p = inp[yy * W + xx];
+          if (useMax ? p > v : p < v) v = p;
+        }
+        out[y * W + x] = v;
+      }
+      return out;
+    };
+    let g = pass(src, true, true); g = pass(g, false, true);   // ขยายสีขาว (ลบเส้นมืดที่บาง)
+    g = pass(g, true, false); g = pass(g, false, false);       // หดกลับ (ตัวเลขหนาคืนขนาดเดิม)
+    const out = Buffer.alloc(off + W * H);
+    pgm.copy(out, 0, 0, off);
+    Buffer.from(g.buffer).copy(out, off);
+    return out;
+  } catch (e) { return null; }
+}
+
 // ยอดเงิน (x.xx > 0) ทั้งหมดในข้อความ · ไม่นับบรรทัดค่าธรรมเนียม และบรรทัดเวลา
 function moneyList(text) {
   const out = [];
@@ -668,32 +701,60 @@ async function readSlipImage(buf, type) {
   T.eng = Date.now();
   let amounts;
   if (tsvEng) { try { amounts = await checkAmounts(img, tsvEng); } catch (e) { console.error('⚠️ [OCR] อ่านยอดซ้ำไม่สำเร็จ:', e.message); } }
-  // 🌸 ยังหายอดเงินไม่เจอทั้ง 2 รอบ (มักเป็นสลิปธีมลายดอกไม้/การ์ตูน) -> อ่านซ้ำแบบลบพื้นหลังสี
-  //    ใช้ผลใหม่เฉพาะเมื่อรอบไทยและรอบตัวเลขอ่านยอดได้ "ตรงกัน" (กันยอดเพี้ยน)
+  // 🌸 ยังหายอดเงินไม่เจอทั้ง 2 รอบ (มักเป็นสลิปธีมลายดอกไม้/การ์ตูน) -> อ่านซ้ำ 2 แบบ
+  //    แบบ A: ลบพื้นหลังสี · แบบ B: ลบพื้นหลังสี + ลบเส้นบาง (ลายเส้นการ์ตูนที่ทับตัวเลข)
+  //    ใช้ยอดเฉพาะเมื่อตัวอ่านไทย + ตัวอ่านตัวเลข อ่านได้ "ตรงกัน" และอีกแบบไม่ขัดกัน (กันยอดเพี้ยน)
   let desat = null;
-  if (rgbaKeep && (qr || SLIP_WORDS.test(text.replace(/ํา/g, 'ำ'))) && !moneyList(text).length && !moneyList(textEng).length) {
+  // ⚡ ทำเฉพาะรูปที่มี QR สลิปจริง (ไม่เสียเวลากับรูปแชท/รูปสินค้าที่บังเอิญมีคำว่า โอน/บาท)
+  if (rgbaKeep && qr && qr.transRef && qr.crcOk !== false && !moneyList(text).length && !moneyList(textEng).length) {
+    const td = Date.now();
     try {
-      const td = Date.now();
-      const imgD = prepareImage(rgbaKeep, null, undefined, true);
-      if (imgD) {
-        const rd = await recognizeSafe(main, imgD, 'main');
-        const tD = String(rd.data.text || '');
-        const eD = await engPassFull(imgD);
-        const a1 = moneyList(tD), a2 = new Set(moneyList(eD.text));
-        const common = a1.filter(v => a2.has(v));
-        if (common.length) {
-          desat = { text: tD, textEng: eD.text, tsv: eD.tsv, img: imgD, amount: Math.max.apply(null, common), ms: Date.now() - td };
-          console.log('🌸 [OCR] สลิปพื้นหลังสี: อ่านซ้ำแบบลบพื้นหลังได้ยอด ' + desat.amount + ' (' + desat.ms + ' ms)');
-        } else console.log('🌸 [OCR] อ่านซ้ำแบบลบพื้นหลังแล้ว ยอดไม่ตรงกัน/ไม่พบ -> ใช้ผลเดิม (' + (Date.now() - td) + ' ms)');
+      const imgA = prepareImage(rgbaKeep, null, undefined, true);
+      if (imgA) {
+        const readV = async (img) => {
+          const r = await recognizeSafe(main, img, 'main');
+          const th = String(r.data.text || '');
+          const en = await engPassFull(img);
+          const a = moneyList(th), b = moneyList(en.text);
+          return { img, th, en: en.text, tsv: en.tsv, vals: Array.from(new Set(a.concat(b))), agree: Array.from(new Set(a.filter(v => b.includes(v)))) };
+        };
+        const A = await readV(imgA);
+        const imgB = closeThinLines(imgA, 3);
+        const B = imgB ? await readV(imgB) : { vals: [], agree: [] };
+        let X = null, use = null;
+        if (A.agree.length && B.agree.length) {
+          const both = A.agree.filter(v => B.agree.includes(v));
+          if (both.length) { X = Math.max.apply(null, both); use = B.agree.length && !A.agree.includes(X) ? B : A; }
+        } else if (A.agree.length) {
+          const x = Math.max.apply(null, A.agree);
+          if (!B.vals.length || B.vals.includes(x)) { X = x; use = A; }
+        } else if (B.agree.length) {
+          const x = Math.max.apply(null, B.agree);
+          if (!A.vals.length || A.vals.includes(x)) { X = x; use = B; }
+        }
+        const ms = Date.now() - td;
+        if (X != null) {
+          desat = { X, use, A, B, ms };
+          console.log('🌸 [OCR] สลิปพื้นหลังสี: อ่านซ้ำได้ยอด ' + X + ' (แบบ ' + (use === A ? 'A ลบพื้นหลัง' : 'B ลบพื้นหลัง+เส้นบาง') + ' · A=' + A.agree.join(',') + ' B=' + B.agree.join(',') + ' · ' + ms + ' ms)');
+        } else console.log('🌸 [OCR] อ่านซ้ำแล้ว ยอดไม่ตรงกัน/ไม่พบ -> ใช้ผลเดิม (A=' + A.vals.join(',') + ' B=' + B.vals.join(',') + ' · ' + ms + ' ms)');
       }
     } catch (e) { console.error('⚠️ [OCR] อ่านซ้ำแบบลบพื้นหลังไม่สำเร็จ:', e.message); }
   }
   if (desat) {
+    const { X, use, A, B } = desat;
+    // ข้อความ: ใช้ของแบบ A (ชื่อ/บัญชี/เลขที่รายการ อ่านได้ครบกว่า) · ตัดตัวเลขแบบยอดเงินที่ไม่ใช่ยอดที่อ่านตรงกันออก
+    // แล้วใส่บรรทัดยอดที่อ่านตรงกันไว้ท้าย (บอทจะได้ยอดเดียว ไม่สับสนกับตัวเลขที่อ่านเพี้ยน)
+    const Xs = X.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const scrub = (t) => String(t || '').split('\n').map(l => /ธรรมเนียม/.test(l) ? l : l.replace(/(?<![\d.,])(\d{1,3}(?:,\d{3})+|\d+)\.\d{2}(?!\d)/g, m => Math.abs(parseFloat(m.replace(/,/g, '')) - X) < 0.005 ? m : ' ')).join('\n');
+    let outText = scrub(A.th);
+    if (!moneyList(outText).includes(X)) outText += '\nจำนวน: ' + Xs + ' บาท';
+    // อ่านยอดซ้ำเฉพาะกรอบยอด จากรูปแบบ B (ตัวเลขชัดกว่า เพราะลบเส้นที่ทับออกแล้ว) -> บอทเทียบอีกชั้น
     let am2;
-    if (desat.tsv) { try { am2 = await checkAmounts(desat.img, desat.tsv); } catch (e) {} }
+    const chk = B && B.tsv ? B : use;
+    if (chk.tsv) { try { am2 = await checkAmounts(chk.img, chk.tsv); } catch (e) {} }
     await recycleIfHeavy();
     T.end = Date.now();
-    const out = { text: desat.text, textEng: desat.textEng, qr, desat: true, timing: 'QR ' + (T.qr - T.s) + ' · อ่านปกติ ' + (T.eng - tPrep0) + ' · อ่านซ้ำลบพื้นหลัง ' + desat.ms + ' ms', confidence: Math.round(Number(r1.data.confidence) || 0) };
+    const out = { text: outText, textEng: scrub(use.en), qr, desat: use === A ? 'A' : 'B', timing: 'QR ' + (T.qr - T.s) + ' · อ่านปกติ ' + (T.eng - tPrep0) + ' · อ่านซ้ำลบพื้นหลัง ' + desat.ms + ' ms', confidence: Math.round(Number(r1.data.confidence) || 0) };
     if (am2) out.amounts = am2;
     return out;
   }

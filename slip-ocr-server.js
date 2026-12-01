@@ -16,7 +16,7 @@ try { jsQR = require('jsqr'); } catch (e) { console.warn('⚠️ [OCR] ไม่
 
 const PORT = process.env.PORT || 3000;
 // เวอร์ชันของไฟล์นี้ (ปุ่ม "ทดสอบการเชื่อมต่อ" ในบอทจะแสดง -> เช็กได้ว่าเซิร์ฟเวอร์ทุกตัว Deploy ตัวเดียวกันแล้ว)
-const OCR_VERSION = '2026-11-07';
+const OCR_VERSION = '2026-12-01';
 const OCR_SECRET = String(process.env.OCR_SECRET || '');
 const LANGS = (process.env.OCR_LANGS || 'tha+eng').split('+').map(s => s.trim()).filter(Boolean);
 const ENG_PASS = process.env.OCR_ENG_PASS !== '0';
@@ -353,8 +353,10 @@ function decodeRGBA(buf, type) {
 // 🔍 เตรียมรูปก่อนอ่าน: ขาวดำ + ขยายรูปเล็ก (สลิปที่ส่งผ่าน Messenger มักถูกย่อ ตัวหนังสือเล็ก อ่านพลาดง่าย)
 const OCR_TARGET_WIDTH = Number(process.env.OCR_TARGET_WIDTH) || 1000;
 const QUICK_WIDTH = Number(process.env.OCR_QUICK_WIDTH) || 480;     // ความกว้างรูปตอนเช็กเร็วว่าเป็นสลิปไหม
-const QUICK_CHECK = process.env.OCR_QUICK_CHECK !== '0';            // ปิดได้ด้วย OCR_QUICK_CHECK=0
-function prepareImage(src, fallbackBuf, targetWidth) {
+const QUICK_CHECK = process.env.OCR_QUICK_CHECK !== '0';
+const DESAT_RETRY = process.env.OCR_DESAT_RETRY !== '0';            // 🌸 อ่านซ้ำแบบลบพื้นหลังสี เมื่อหายอดเงินไม่เจอ · ปิดได้ด้วย OCR_DESAT_RETRY=0
+const DESAT_K = Number(process.env.OCR_DESAT_K) || 3;            // ปิดได้ด้วย OCR_QUICK_CHECK=0
+function prepareImage(src, fallbackBuf, targetWidth, desat) {
   if (!src) return fallbackBuf;
   try {
     const w = src.width, h = src.height, d = src.data;
@@ -364,7 +366,15 @@ function prepareImage(src, fallbackBuf, targetWidth) {
     const W = Math.round(w * scale), H = Math.round(h * scale);
     if (W * H > 6e6) return fallbackBuf;
     const g = new Float32Array(w * h);
-    for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+    if (desat) {
+      // 🌸 ลบพื้นหลังสี (ธีมสลิปลายดอกไม้/การ์ตูน): พิกเซลยิ่งมีสีสด ยิ่งถูกดันให้ขาว · ตัวหนังสือสีเทา/ดำไม่มีสี จึงเหลืออยู่
+      for (let i = 0, j = 0; i < g.length; i++, j += 4) {
+        const r = d[j], gg = d[j + 1], b = d[j + 2];
+        const mx = r > gg ? (r > b ? r : b) : (gg > b ? gg : b), mn = r < gg ? (r < b ? r : b) : (gg < b ? gg : b);
+        const v = 0.299 * r + 0.587 * gg + 0.114 * b + DESAT_K * (mx - mn);
+        g[i] = v > 255 ? 255 : v;
+      }
+    } else for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
     // ⚡ ส่งให้ Tesseract เป็นไฟล์ PGM (ภาพขาวดำแบบไม่บีบอัด) แทน PNG
     //    พิกเซลเหมือนเดิมทุกจุด -> ผลอ่านเหมือนเดิมทุกตัวอักษร แต่ไม่ต้องบีบอัด/คลายไฟล์ (เร็วขึ้น ~0.5-1 วิ บน Render ฟรี)
     const head = Buffer.from('P5\n' + W + ' ' + H + '\n255\n', 'ascii');
@@ -591,6 +601,20 @@ app.post('/ocr', async (req, res) => {
 });
 
 // อ่านรูปสลิป 1 รูป (ทำในคิว ทีละรูป)
+// ยอดเงิน (x.xx > 0) ทั้งหมดในข้อความ · ไม่นับบรรทัดค่าธรรมเนียม และบรรทัดเวลา
+function moneyList(text) {
+  const out = [];
+  for (const l of String(text || '').split('\n')) {
+    if (/ธรรมเนียม/.test(l)) continue;
+    if (/\d{1,2}:\d{2}/.test(l) && !/บาท|THB|฿/i.test(l)) continue;
+    for (const x of l.replace(/(\d),\s(\d{3})/g, '$1,$2').match(/(?<![\d.,])(\d{1,3}(?:,\d{3})+|\d+)\.\d{2}(?!\d)/g) || []) {
+      const v = parseFloat(x.replace(/,/g, ''));
+      if (v > 0) out.push(v);
+    }
+  }
+  return out;
+}
+
 async function readSlipImage(buf, type) {
   const T = { s: Date.now() };
   let rgba = decodeRGBA(buf, type);
@@ -624,6 +648,7 @@ async function readSlipImage(buf, type) {
   if (!qr) { const tq = Date.now(); qr = findSlipQr(rgba, smallImg ? 'heavy' : 2); T.qr2 = Date.now() - tq; }
   const tPrep0 = Date.now();
   const img = prepareImage(rgba, buf);
+  const rgbaKeep = DESAT_RETRY ? rgba : null; // เก็บไว้อ่านซ้ำแบบลบพื้นหลังสี (ถ้าหายอดไม่เจอ)
   rgba = null;
   T.prep = Date.now();
   const r1 = await recognizeSafe(main, img, 'main');
@@ -643,6 +668,35 @@ async function readSlipImage(buf, type) {
   T.eng = Date.now();
   let amounts;
   if (tsvEng) { try { amounts = await checkAmounts(img, tsvEng); } catch (e) { console.error('⚠️ [OCR] อ่านยอดซ้ำไม่สำเร็จ:', e.message); } }
+  // 🌸 ยังหายอดเงินไม่เจอทั้ง 2 รอบ (มักเป็นสลิปธีมลายดอกไม้/การ์ตูน) -> อ่านซ้ำแบบลบพื้นหลังสี
+  //    ใช้ผลใหม่เฉพาะเมื่อรอบไทยและรอบตัวเลขอ่านยอดได้ "ตรงกัน" (กันยอดเพี้ยน)
+  let desat = null;
+  if (rgbaKeep && (qr || SLIP_WORDS.test(text.replace(/ํา/g, 'ำ'))) && !moneyList(text).length && !moneyList(textEng).length) {
+    try {
+      const td = Date.now();
+      const imgD = prepareImage(rgbaKeep, null, undefined, true);
+      if (imgD) {
+        const rd = await recognizeSafe(main, imgD, 'main');
+        const tD = String(rd.data.text || '');
+        const eD = await engPassFull(imgD);
+        const a1 = moneyList(tD), a2 = new Set(moneyList(eD.text));
+        const common = a1.filter(v => a2.has(v));
+        if (common.length) {
+          desat = { text: tD, textEng: eD.text, tsv: eD.tsv, img: imgD, amount: Math.max.apply(null, common), ms: Date.now() - td };
+          console.log('🌸 [OCR] สลิปพื้นหลังสี: อ่านซ้ำแบบลบพื้นหลังได้ยอด ' + desat.amount + ' (' + desat.ms + ' ms)');
+        } else console.log('🌸 [OCR] อ่านซ้ำแบบลบพื้นหลังแล้ว ยอดไม่ตรงกัน/ไม่พบ -> ใช้ผลเดิม (' + (Date.now() - td) + ' ms)');
+      }
+    } catch (e) { console.error('⚠️ [OCR] อ่านซ้ำแบบลบพื้นหลังไม่สำเร็จ:', e.message); }
+  }
+  if (desat) {
+    let am2;
+    if (desat.tsv) { try { am2 = await checkAmounts(desat.img, desat.tsv); } catch (e) {} }
+    await recycleIfHeavy();
+    T.end = Date.now();
+    const out = { text: desat.text, textEng: desat.textEng, qr, desat: true, timing: 'QR ' + (T.qr - T.s) + ' · อ่านปกติ ' + (T.eng - tPrep0) + ' · อ่านซ้ำลบพื้นหลัง ' + desat.ms + ' ms', confidence: Math.round(Number(r1.data.confidence) || 0) };
+    if (am2) out.amounts = am2;
+    return out;
+  }
   await recycleIfHeavy();
   T.end = Date.now();
   const timing = 'QR ' + (T.qr - T.s) + (T.quick ? ' · เช็กสลิป ' + (T.quick - T.qr) : '') + (T.qr2 ? ' · QR ละเอียด ' + T.qr2 : '') + ' · เตรียมรูป ' + (T.prep - tPrep0) + ' · อ่าน ' + (T.ocr - T.prep) + (textEng ? ' · รอบ 2' + (refRetry ? ' (เช็กเลขอ้างอิง)' : '') + ' ' + (T.eng - T.ocr) : '') + (amounts && amounts.length ? ' · อ่านยอดซ้ำ ' + (T.end - T.eng) : '') + ' ms';
